@@ -24,7 +24,7 @@
     "freecode-sh",
     "deepseek"
   ],
-  "license": "MIT-NC-1.0",
+  "license": "LicenseRef-MITNC-1.0",
   "scripts": {
     "test": "node test.mjs"
   },
