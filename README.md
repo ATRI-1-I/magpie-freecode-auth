@@ -1,5 +1,9 @@
 # magpie-freecode-auth
 
+[![GitHub Stars](https://img.shields.io/github/stars/ATRI-1-I/magpie-freecode-auth?style=flat-square)](https://github.com/ATRI-1-I/magpie-freecode-auth/stargazers)
+[![License: MIT-NC-1.0](https://img.shields.io/badge/license-MIT--NC--1.0-blue.svg)](./LICENSE)
+[![Magpie Plugin](https://img.shields.io/badge/Magpie-Plugin-purple.svg)](https://usemagpie.ai)
+
 为 [Magpie](https://usemagpie.ai) 和 [OpenCode](https://opencode.ai) 接入 freecode 的免费模型。
 
 无需安装或运行 freecode 桌面端，通过浏览器登录后即可使用账户中的免费额度。
@@ -80,4 +84,6 @@ magpie plugin options magpie-freecode-auth '{"api":"https://api.example","auth":
 
 [MIT-NC-1.0](./LICENSE)：允许学习、修改和分发，但禁止用于 AI 模型训练以及 Anthropic 和 Claude 的相关使用。
 
-本项目为非官方插件，与 freecode 无关联。
+## 免责声明
+
+本项目为非官方插件，与 freecode、Magpie 或 OpenCode 没有关联，也不代表其认可或支持。使用本插件即表示您自行承担相关风险，并应遵守适用服务条款和当地法律法规。
