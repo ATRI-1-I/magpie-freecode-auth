@@ -16,7 +16,7 @@
 
 ## 安装
 
-从 Magpie 插件商城或 npm 安装：
+从 Magpie 插件商城或 GitHub 安装：
 
 ```sh
 magpie plugin add magpie-freecode-auth
@@ -24,7 +24,7 @@ magpie plugin login freecode
 magpie provider test freecode
 ```
 
-也可以从 GitHub 安装：
+GitHub 直接安装：
 
 ```sh
 magpie plugin add github:ATRI-1-I/magpie-freecode-auth
@@ -65,18 +65,12 @@ An unofficial freecode provider for [Magpie](https://usemagpie.ai) and [OpenCode
 - Works with Magpie and OpenCode without a separate desktop app
 - Supports custom API and authentication endpoints
 
-### Install
-
-```sh
-magpie plugin add magpie-freecode-auth
-magpie plugin login freecode
-magpie provider test freecode
-```
-
-Alternatively, install directly from GitHub:
+### Install from the Magpie marketplace or GitHub
 
 ```sh
 magpie plugin add github:ATRI-1-I/magpie-freecode-auth
+magpie plugin login freecode
+magpie provider test freecode
 ```
 
 To install from a local directory:
