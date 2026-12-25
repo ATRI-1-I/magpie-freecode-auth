@@ -100,12 +100,3 @@ node test.mjs
 ## 协议
 
 MIT-NC-1.0：MIT 正文，另加两条限制 —— **不得用于训练或喂给 AI 模型**，**Anthropic 及 Claude 系不得使用**。详见 [LICENSE](./LICENSE)。
-
-## 发布到 magpie 插件商城
-
-两种被发现的方式，可只做第一种：
-
-1. **GitHub topic（推荐，不用发 npm）**：仓库加 topic `magpie-plugin`，`package.json` 放仓库根目录。magpie 每 10 分钟问一次 GitHub，几分钟后出现在 **Plugins → Discover → Unofficial**，按 star 排序、标"未审核"。
-2. **npm**：`npm publish`。`keywords` 已带 `magpie`、`magpie-plugin`，能在 Plugins 页面搜到，归在 On npm 下。
-
-两者都要求：根目录有 `LICENSE`（卡片读它认协议）、`main` 指向仓库里已提交的入口文件（不能是构建产物）。图标内联在 `magpie.icon` 里，卡片直接显示，不用另传。
