@@ -1,7 +1,7 @@
 # magpie-freecode-auth
 
 [![GitHub Stars](https://img.shields.io/github/stars/ATRI-1-I/magpie-freecode-auth?style=flat-square)](https://github.com/ATRI-1-I/magpie-freecode-auth/stargazers)
-[![License: MIT-NC-1.0](https://img.shields.io/badge/license-MIT--NC--1.0-blue.svg)](./LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-blue.svg)](./LICENSE)
 [![Magpie Plugin](https://img.shields.io/badge/Magpie-Plugin-purple.svg)](https://usemagpie.ai)
 
 为 [Magpie](https://usemagpie.ai) 和 [OpenCode](https://opencode.ai) 接入 freecode 的免费模型。
@@ -82,7 +82,7 @@ magpie plugin options magpie-freecode-auth '{"api":"https://api.example","auth":
 
 ## 协议
 
-[MIT-NC-1.0](./LICENSE)：允许学习、修改和分发，但禁止用于 AI 模型训练以及 Anthropic 和 Claude 的相关使用。
+[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)，SPDX 标识为 `LicenseRef-MITNC-1.0`。
 
 ## 免责声明
 
