@@ -22,6 +22,7 @@ const PROVIDER = "freecode"
 const API = "https://api.freecode.sh"
 const AUTH = "https://auth.freecode.sh"
 const CLIENT_ID = "freecode-cli"
+const DEVICE_SCOPE = "openid profile email offline_access freecode:inference"
 const TOKEN_PATH = "/api/auth/oauth2/token"
 const DEVICE_CODE_PATH = "/api/auth/device/code"
 const FUNDED_MODELS_PATH = "/api/workspace/funded-models"
@@ -32,9 +33,28 @@ const TURN_RENEW_MS = 45_000
 const MAX_ATTEMPTS = 5
 const MAX_BACKOFF_MS = 20_000
 // freecode serves three runs per account at once and answers `429 All runs are
-// busy` past that. Queueing here keeps its slot accounting and our request rate
-// in step, instead of spending the 429s.
-const RUN_SLOTS = 1
+// busy` past that. Keep the queue per account: one busy account must not hold
+// every other signed-in account behind it.
+const RUN_SLOTS = 2
+const USAGE_TIMEOUT_MS = 12_000
+const REFRESH_TIMEOUT_MS = 8_000
+const CLOCK_SKEW_OFFSETS_MS = [-30_000, -60_000, -90_000, -120_000, 30_000, 60_000, 90_000]
+let clockSkewMs = 0
+
+function proofIat(offset = clockSkewMs) {
+  return Math.floor((Date.now() + offset) / 1000)
+}
+
+function nextClockSkew(current) {
+  const candidates = CLOCK_SKEW_OFFSETS_MS.filter((offset) => offset !== current)
+  const candidate = candidates.find((offset) => Math.sign(offset) === Math.sign(current) || current === 0)
+    ?? candidates[0]
+  return candidate ?? 0
+}
+
+function clockSkewError(body) {
+  return body?.dpop_reason === "clock_skew" || /iat is outside the accepted window/i.test(body?.error_description ?? "")
+}
 
 // What the provider shows before an account's own list arrives.
 // `region` marks the models freecode funds but only serves in some regions:
@@ -53,9 +73,54 @@ export const FreeCodePlugin = async (input = {}, options = {}) => {
   // freecode groups a run by the conversation it belongs to; magpie gives each
   // chat a session id, so one conversation per session.
   const conversations = new Map()
-  // Freecode serves three runs per account at once; hold requests here rather
-  // than letting the fourth get a 429.
-  const running = createSlots(RUN_SLOTS)
+  // freecode sends DPoP-Nonce on token and API answers; RFC 9449 requires the
+  // next proof to echo it, scoped to the origin and the DPoP key.
+  const dpopNonces = new Map()
+  // Freecode serves three runs per account at once; hold requests per account
+  // rather than serializing every account behind one global gate.
+  const running = new Map()
+  const slotsFor = (account) => {
+    const key = accountSlotKey(account)
+    let slots = running.get(key)
+    if (!slots) {
+      slots = createSlots(RUN_SLOTS)
+      running.set(key, slots)
+    }
+    return slots
+  }
+  // A refresh token freecode has already spent, and what it gave back. A save
+  // that failed must not make the next call spend the old token again: that is
+  // what signs an account out when the vendor rotates refresh tokens.
+  const renewed = new Map()
+  const renewing = new Map()
+
+  const rememberRenewal = (spent, tokens) => {
+    if (!spent) return
+    renewed.set(spent, tokens)
+    if (renewed.size > 256) renewed.delete(renewed.keys().next().value)
+  }
+
+  // spendRefresh trades a refresh token once per process: everyone asking for
+  // the same spent token waits for the one exchange, and later callers get
+  // what it gave. Accounts have their own tokens, so they never wait on each
+  // other.
+  const spendRefresh = async (account, signal) => {
+    const spent = refreshOf(account)
+    if (spent === "") return { ok: false, expired: true, error: "没有 refresh token" }
+    const known = renewed.get(spent)
+    if (known) return { ok: true, tokens: known }
+    let pending = renewing.get(spent)
+    if (!pending) {
+      pending = exchangeRefresh(auth, spent, dpopOf(account), signal, dpopNonces)
+        .then((result) => {
+          if (result.ok) rememberRenewal(spent, result.tokens)
+          return result
+        })
+        .finally(() => renewing.delete(spent))
+      renewing.set(spent, pending)
+    }
+    return pending
+  }
 
   const log = (level, message) => {
     try {
@@ -65,12 +130,73 @@ export const FreeCodePlugin = async (input = {}, options = {}) => {
     }
   }
 
-  const save = async (body) => {
-    try {
-      await client?.auth?.set?.({ path: { id: PROVIDER }, body })
-    } catch (error) {
-      log("warn", `could not save the sign-in: ${messageOf(error)}`)
+  const save = async (body, signal) => {
+    const set = client?.auth?.set
+    if (typeof set !== "function") return false
+    if (signal?.aborted) return false
+    let why
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (signal?.aborted) return false
+      if (attempt) await sleep(100 * attempt)
+      try {
+        const saved = await set.call(client.auth, { path: { id: PROVIDER }, body })
+        if (saved?.error) throw new Error(messageOf(saved.error))
+        return true
+      } catch (error) {
+        why = error
+      }
     }
+    log("warn", `could not save the renewed sign-in: ${messageOf(why)}`)
+    return false
+  }
+
+  const refreshNow = async (current, signal) => {
+    const result = await spendRefresh(current, signal)
+    if (!result.ok) return { ok: false, expired: result.expired, error: result.error }
+    const next = accountWith(current, result.tokens)
+    // A failed save is not a failed refresh: the new pair is kept in memory
+    // above and saved again on the next call, instead of spending the old
+    // refresh token twice.
+    await save(next, signal)
+    return { ok: true, account: next }
+  }
+
+  // refreshLocked renews one account under magpie's account renewal lock, so
+  // another magpie process renewing the same sign-in is seen and its result
+  // taken instead of spending the same refresh token twice. force is for a 401
+  // on an access token that has not reached its expiry yet: only a token
+  // another caller already replaced counts as fresh then.
+  const refreshLocked = async (account, { force = false, signal } = {}) => {
+    const renewUnderLock = async (stored) => {
+      const current = stored && refreshOf(stored) ? stored : account
+      const access = accessOf(current)
+      const replaced = access !== accessOf(account)
+      if (access && !expiredSoon(current) && (!force || replaced)) {
+        return { ok: true, account: current, reused: true }
+      }
+      return refreshNow(current, signal)
+    }
+
+    const lock = client?.auth?.lock
+    if (typeof lock !== "function") return refreshNow(account, signal)
+
+    let ran = false
+    let result
+    try {
+      await lock.call(client.auth, { path: { id: PROVIDER } }, async (stored) => {
+        ran = true
+        result = await renewUnderLock(stored)
+        return result
+      })
+    } catch (error) {
+      // A lock that failed (couldn't be taken, or the store couldn't be read)
+      // must not fall back to renewing outside it: another host may have
+      // spent this refresh token a moment ago.
+      return { ok: false, error: messageOf(error), aborted: signal?.aborted === true }
+    }
+    // An older magpie answers an unknown method with a stub that never calls
+    // fn; renew without the lock then, as before.
+    return ran && result ? result : refreshNow(account, signal)
   }
 
   return {
@@ -98,13 +224,13 @@ export const FreeCodePlugin = async (input = {}, options = {}) => {
             return {
               url: device.verification_uri_complete ?? device.verification_uri,
               instructions: device.user_code
-                ? `打开的页面里确认一下，验证码是 ${device.user_code}。确认完这里会自己完成。`
-                : "在打开的页面里确认一下，确认完这里会自己完成。",
+                ? `打开的页面里确认一下，验证码是 ${device.user_code}（按提示完成账号授权及数据选项）。确认完这里会自己完成。`
+                : "在打开的页面里确认一下，按提示完成账号授权及数据选项，确认完这里会自己完成。",
               method: "auto",
               async callback(_code, { signal } = {}) {
-                const granted = await waitForGrant(auth, device, { signal, startedAt })
+                const granted = await waitForGrant(auth, device, { signal, startedAt, nonces: dpopNonces })
                 if (!granted.ok) return { type: "failed", error: granted.error }
-                return signInResult(granted.tokens)
+                return signInResult(await withIdentity(api, granted.tokens, { signal, nonces: dpopNonces }))
               },
             }
           },
@@ -115,11 +241,11 @@ export const FreeCodePlugin = async (input = {}, options = {}) => {
           // browser step is involved.
           type: "api",
           keyless: true,
-          label: "导入 freecode 桌面端的登录",
+          label: "导入当前 freecode 桌面端账号（退出客户端后会失效）",
           placeholder: "点一下就行",
           async authorize() {
             try {
-              const session = readDesktopSession()
+              const session = readDesktopSession(auth, dpopNonces)
               if (!session) {
                 return {
                   type: "failed",
@@ -127,16 +253,17 @@ export const FreeCodePlugin = async (input = {}, options = {}) => {
                     "没找到 freecode 桌面端的登录（只在 Windows 上能读，而且桌面端要登录过一次）。用上面那个浏览器登录就行。",
                 }
               }
-              const tokens = await exchangeRefresh(auth, session.refreshToken, session.dpopPrivateJwk)
+              const tokens = await exchangeRefresh(auth, session.refreshToken, session.dpopPrivateJwk, undefined, dpopNonces)
               if (!tokens.ok) return { type: "failed", error: tokens.error }
+              const identified = await withIdentity(api, tokens.tokens, { nonces: dpopNonces })
               return {
                 type: "success",
-                key: tokens.tokens.access,
+                key: identified.access,
                 metadata: {
-                  refresh: tokens.tokens.refresh,
-                  expires: tokens.tokens.expires,
+                  refresh: identified.refresh || session.refreshToken,
+                  expires: identified.expires,
                   dpop: session.dpopPrivateJwk,
-                  ...(tokens.tokens.accountId ? { accountId: tokens.tokens.accountId } : {}),
+                  ...(identified.accountId ? { accountId: identified.accountId } : {}),
                 },
               }
             } catch (error) {
@@ -147,33 +274,52 @@ export const FreeCodePlugin = async (input = {}, options = {}) => {
       ],
 
       async refresh(account) {
-        const tokens = await exchangeRefresh(auth, refreshOf(account), dpopOf(account))
-        if (!tokens.ok) {
-          if (tokens.expired) throw Object.assign(new Error("freecode 让重新登录"), { signIn: "expired" })
-          throw new Error(tokens.error)
+        // magpie already holds this account's renewal lock when it calls this
+        // hook, so only the in-process single flight is needed here.
+        const result = await spendRefresh(account)
+        if (!result.ok) {
+          if (result.expired) throw Object.assign(new Error("freecode 让重新登录"), { signIn: "expired" })
+          throw new Error(result.error)
         }
         return {
-          access: tokens.tokens.access,
-          refresh: tokens.tokens.refresh,
-          expires: tokens.tokens.expires,
+          access: result.tokens.access,
+          refresh: result.tokens.refresh || refreshOf(account),
+          expires: result.tokens.expires,
+          dpop: result.tokens.dpop,
+          ...(account?.accountId ? { accountId: account.accountId } : {}),
+          ...(account?.email ? { email: account.email } : {}),
         }
       },
 
       // What is left of the account's free allowance, as the desktop's Usage
       // page reads it.
-      async usage(getAuth) {
+      async usage(getAuth, _provider, options = {}) {
+        const { signal } = options
+        const budget = AbortSignal.timeout(USAGE_TIMEOUT_MS)
+        const deadline = combineSignals(signal, budget)
         let account = await getAuth()
         if (!accessOf(account)) return { windows: [] }
+        if (expiredSoon(account)) {
+          const refreshed = await refreshLocked(account, { signal: deadline })
+          if (refreshed.ok) account = refreshed.account
+        }
         try {
-          if (expiredSoon(account)) {
-            const renewed = await exchangeRefresh(auth, refreshOf(account), dpopOf(account))
-            if (renewed.ok) account = accountWith(account, renewed.tokens)
+          let body
+          try {
+            body = await getJson(account, `${api}/api/workspace/usage`, deadline, dpopNonces)
+          } catch (error) {
+            if (error?.status !== 401) throw error
+            const refreshed = await refreshLocked(account, { force: true, signal: deadline })
+            if (!refreshed.ok) throw error
+            account = refreshed.account
+            body = await getJson(account, `${api}/api/workspace/usage`, deadline, dpopNonces)
           }
-          const body = await getJson(account, `${api}/api/workspace/usage`)
           const today = body?.usage?.today
           if (!today || typeof today.usedRatio !== "number") return { windows: [] }
           const used = Math.round(today.usedRatio * 1000) / 10
+          const user = account?.accountId ?? account?.metadata?.accountId ?? account?.email ?? account?.metadata?.email
           return {
+            ...(typeof user === "string" && user ? { user } : {}),
             windows: [
               {
                 name: "今日免费额度",
@@ -184,6 +330,9 @@ export const FreeCodePlugin = async (input = {}, options = {}) => {
             ],
           }
         } catch (error) {
+          if (signal?.aborted || budget.aborted || error?.name === "AbortError") {
+            return { windows: [], error: "额度查询超时" }
+          }
           log("warn", `usage: ${messageOf(error)}`)
           return { error: messageOf(error), windows: [] }
         }
@@ -195,32 +344,30 @@ export const FreeCodePlugin = async (input = {}, options = {}) => {
           fetch: async (request, init) => {
             let account = await getAuth()
             const conversation = conversationOf(init?.headers)
-            const attempt = async () => {
-              const release = await running.acquire()
+            for (let attempt = 0; ; attempt += 1) {
+              const rawRelease = await slotsFor(account).acquire()
+              let released = false
+              const release = () => {
+                if (released) return
+                released = true
+                rawRelease()
+              }
               let response
               try {
-                response = await send({ account, api, auth, request, init, conversation, log, onDone: release })
+                response = await send({ account, api, auth, request, init, conversation, log, onDone: release, nonces: dpopNonces })
               } catch (error) {
                 release()
                 throw error
               }
-              if (response.status === 401) {
-                const renewed = await exchangeRefresh(auth, refreshOf(account), dpopOf(account))
-                if (renewed.ok) {
-                  account = accountWith(account, renewed.tokens)
-                  await save(account)
-                  await discard(response)
-                  try {
-                    response = await send({ account, api, auth, request, init, conversation, log, onDone: release })
-                  } catch (error) {
-                    release()
-                    throw error
-                  }
-                }
-              }
-              return response
+              if (response.status !== 401 || attempt > 0) return response
+              const refreshed = await refreshLocked(account, { force: true })
+              if (!refreshed.ok) return response
+              account = refreshed.account
+              await discard(response)
+              // The refused attempt's slot is already back (send releases it
+              // for a non-2xx answer); the retry takes a fresh one for the
+              // account whose token was just renewed.
             }
-            return attempt()
           },
         }
       },
@@ -232,10 +379,19 @@ export const FreeCodePlugin = async (input = {}, options = {}) => {
         if (!accessOf(account)) return provider.models
         try {
           if (expiredSoon(account)) {
-            const renewed = await exchangeRefresh(auth, refreshOf(account), dpopOf(account))
-            if (renewed.ok) account = accountWith(account, renewed.tokens)
+            const refreshed = await refreshLocked(account, { signal: options?.signal })
+            if (refreshed.ok) account = refreshed.account
           }
-          const body = await getJson(account, `${api}${FUNDED_MODELS_PATH}`)
+          let body
+          try {
+            body = await getJson(account, `${api}${FUNDED_MODELS_PATH}`, undefined, dpopNonces)
+          } catch (error) {
+            if (error?.status !== 401) throw error
+            const refreshed = await refreshLocked(account, { force: true, signal: options?.signal })
+            if (!refreshed.ok) throw error
+            account = refreshed.account
+            body = await getJson(account, `${api}${FUNDED_MODELS_PATH}`, undefined, dpopNonces)
+          }
           const listed = Array.isArray(body?.models) ? body.models : []
           if (listed.length === 0) return provider.models
 
@@ -251,7 +407,6 @@ export const FreeCodePlugin = async (input = {}, options = {}) => {
             models[id] = {
               ...seedModelOf(id, seed),
               name: typeof entry.label === "string" && entry.label !== "" ? entry.label : (seed.name ?? id),
-              ...(seed.region ? {} : {}),
             }
           }
           return models
@@ -297,7 +452,7 @@ async function requestDeviceCode(auth) {
   const res = await fetch(`${auth}${DEVICE_CODE_PATH}`, {
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/json" },
-    body: JSON.stringify({ client_id: CLIENT_ID }),
+    body: JSON.stringify({ client_id: CLIENT_ID, resource: API, scope: DEVICE_SCOPE }),
     signal: AbortSignal.timeout(20_000),
   })
   const body = await res.json().catch(() => undefined)
@@ -305,78 +460,113 @@ async function requestDeviceCode(auth) {
   return body
 }
 
-async function waitForGrant(auth, device, { signal, startedAt }) {
+async function waitForGrant(auth, device, { signal, startedAt, nonces }) {
   const privateJwk = await newDpopKey()
   const deadline = Date.now() + Math.min(device.expires_in ?? 900, 900) * 1000
   let interval = Math.max(2, device.interval ?? 5) * 1000
+  const url = `${auth}${TOKEN_PATH}`
+  let skewOffset = clockSkewMs
 
   while (Date.now() < deadline) {
     await sleep(interval)
     if (signal?.aborted) return { ok: false, error: "登录被取消了" }
-    const res = await fetch(`${auth}${TOKEN_PATH}`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/x-www-form-urlencoded",
-        dpop: await dpopProof(privateJwk, "POST", `${auth}${TOKEN_PATH}`),
-        ...clientHeaders(),
-      },
-      body: new URLSearchParams({
-        grant_type: "urn:ietf:params:oauth:grant-type:device_code",
-        device_code: device.device_code,
-        client_id: CLIENT_ID,
-      }),
-      signal,
+    const form = new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+      device_code: device.device_code,
+      client_id: CLIENT_ID,
     })
-    const body = await res.json().catch(() => undefined)
-    if (res.ok && body?.access_token) {
-      return { ok: true, tokens: tokensOf(body, privateJwk) }
+    let code = ""
+    let res
+    for (let attempt = 0; ; attempt += 1) {
+      res = await fetch(url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          dpop: await dpopProof(privateJwk, "POST", url, undefined, nonceOf(url, privateJwk, nonces), skewOffset),
+          ...clientHeaders(),
+        },
+        body: form,
+        signal: combineSignals(signal, AbortSignal.timeout(REFRESH_TIMEOUT_MS + 12_000)),
+      })
+      rememberNonce(url, privateJwk, res, nonces)
+      const body = await res.json().catch(() => undefined)
+      if (clockSkewError(body)) {
+        skewOffset = nextClockSkew(skewOffset)
+        await discard(res)
+        if (attempt >= CLOCK_SKEW_OFFSETS_MS.length) {
+          return { ok: false, error: "本机时间与 freecode 服务器不同步，请校准系统时间后重试。" }
+        }
+        continue
+      }
+      code = typeof body?.error === "string" ? body.error : ""
+      if (code === "authorization_pending") break
+      if (code === "slow_down") {
+        interval += 5000
+        break
+      }
+      if (code === "access_denied") return { ok: false, error: "你在浏览器里拒绝了这次登录。" }
+      if (code === "expired_token") return { ok: false, error: "登录码过期了，重新点一次登录。" }
+      if (res.ok && body?.access_token) {
+        clockSkewMs = skewOffset
+        return { ok: true, tokens: tokensOf(body, privateJwk) }
+      }
+      if (attempt === 0 && (await nonceChallenge(res))) {
+        await discard(res)
+        continue
+      }
+      return { ok: false, error: `freecode 没给登录结果（HTTP ${res.status}${code ? `, ${code}` : ""}）` }
     }
-    const code = typeof body?.error === "string" ? body.error : ""
-    if (code === "authorization_pending") continue
-    if (code === "slow_down") {
-      interval += 5000
-      continue
-    }
-    if (code === "access_denied") return { ok: false, error: "你在浏览器里拒绝了这次登录。" }
-    if (code === "expired_token") return { ok: false, error: "登录码过期了，重新点一次登录。" }
-    return { ok: false, error: `freecode 没给登录结果（HTTP ${res.status}${code ? `, ${code}` : ""}）` }
   }
   return { ok: false, error: "等浏览器确认超时了，重新点一次登录。" }
 }
 
-async function exchangeRefresh(auth, refreshToken, privateJwk) {
+async function exchangeRefresh(auth, refreshToken, privateJwk, signal, nonces) {
   if (typeof refreshToken !== "string" || refreshToken === "") {
     return { ok: false, expired: true, error: "没有 refresh token" }
   }
   if (!privateJwk?.d) return { ok: false, expired: true, error: "没有 DPoP 私钥" }
   try {
     const url = `${auth}${TOKEN_PATH}`
-    const res = await fetch(url, {
-      method: "POST",
-      headers: {
-        "content-type": "application/x-www-form-urlencoded",
-        dpop: await dpopProof(privateJwk, "POST", url),
-        ...clientHeaders(),
-      },
-      body: new URLSearchParams({
-        grant_type: "refresh_token",
-        refresh_token: refreshToken,
-        client_id: CLIENT_ID,
-      }),
-      signal: AbortSignal.timeout(30_000),
+    const form = new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: refreshToken,
+      client_id: CLIENT_ID,
     })
-    const body = await res.json().catch(() => undefined)
-    if (!res.ok || !body?.access_token) {
-      const expired = res.status === 400 || res.status === 401
-      const code = typeof body?.error === "string" ? body.error : `HTTP ${res.status}`
-      return { ok: false, expired, error: `freecode 登录过期了（${code}）` }
+    const deadline = combineSignals(signal, AbortSignal.timeout(REFRESH_TIMEOUT_MS))
+    let skewOffset = clockSkewMs
+    let res
+    for (let attempt = 0; ; attempt += 1) {
+      res = await fetch(url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          dpop: await dpopProof(privateJwk, "POST", url, undefined, nonceOf(url, privateJwk, nonces), skewOffset),
+          ...clientHeaders(),
+        },
+        body: form,
+        signal: deadline,
+      })
+      rememberNonce(url, privateJwk, res, nonces)
+      const body = await res.json().catch(() => undefined)
+      if (clockSkewError(body)) {
+        skewOffset = nextClockSkew(skewOffset)
+        await discard(res)
+        if (attempt < CLOCK_SKEW_OFFSETS_MS.length) continue
+        return { ok: false, expired: false, error: "本机时间与 freecode 服务器不同步，请校准系统时间后重试。" }
+      }
+      if (!res.ok || !body?.access_token) {
+        const expired = res.status === 400 || res.status === 401
+        const code = typeof body?.error === "string" ? body.error : `HTTP ${res.status}`
+        if (process.env.FREECODE_DEBUG === "1") console.log(`[freecode] token exchange HTTP ${res.status}, ${code}`)
+        return { ok: false, expired, error: `freecode 登录过期了（${code}）` }
+      }
+      clockSkewMs = skewOffset
+      return { ok: true, tokens: tokensOf(body, privateJwk) }
     }
-    return { ok: true, tokens: tokensOf(body, privateJwk) }
   } catch (error) {
     return { ok: false, expired: false, error: messageOf(error) }
   }
 }
-
 function tokensOf(body, privateJwk) {
   const expires = body.expires_at
     ? body.expires_at * 1000
@@ -398,6 +588,26 @@ function signInResult(tokens, privateJwk) {
     expires: tokens.expires,
     dpop: privateJwk ?? tokens.dpop,
     ...(tokens.accountId ? { accountId: tokens.accountId } : {}),
+    ...(tokens.email ? { email: tokens.email } : {}),
+  }
+}
+
+async function withIdentity(api, tokens, { signal, nonces } = {}) {
+  if (tokens.accountId && tokens.email) return tokens
+  if (!tokens.access || !tokens.dpop?.d) return tokens
+  try {
+    const body = await getJson({ access: tokens.access, dpop: tokens.dpop }, `${api}/api/auth/get-session`, signal, nonces)
+    const user = body?.user
+    const accountId = typeof user?.id === "string" && user.id ? user.id : undefined
+    const email = typeof user?.email === "string" && user.email ? user.email : undefined
+    if (!accountId && !email) return tokens
+    return {
+      ...tokens,
+      ...(accountId ? { accountId } : {}),
+      ...(email ? { email } : {}),
+    }
+  } catch {
+    return tokens
   }
 }
 
@@ -428,10 +638,10 @@ function accountOf(idToken) {
 // account turn so the run holds one of the account's slots, and that turn
 // released when the reply is over. A turn that is never released is what
 // turns into `429 All runs are busy`.
-async function send({ account, api, auth, request, init, conversation, log, onDone }) {
+async function send({ account, api, auth, request, init, conversation, log, onDone, nonces }) {
   let last
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
-    last = await sendOnce({ account, api, auth, request, init, conversation, onDone })
+    last = await sendOnce({ account, api, auth, request, init, conversation, onDone, nonces })
     if (!retryable(last)) return last
     if (attempt === MAX_ATTEMPTS) return last
     const waitMs = await retryDelay(last, attempt)
@@ -442,7 +652,7 @@ async function send({ account, api, auth, request, init, conversation, log, onDo
   return last
 }
 
-async function sendOnce({ account, api, auth, request, init, conversation, onDone }) {
+async function sendOnce({ account, api, auth, request, init, conversation, onDone, nonces }) {
   const url = typeof request === "string" ? request : (request?.url ?? String(request))
   const turn = randomUUID()
   const headers = new Headers(init?.headers)
@@ -451,8 +661,6 @@ async function sendOnce({ account, api, auth, request, init, conversation, onDon
   headers.delete("host")
   headers.delete("content-length")
   const access = accessOf(account)
-  headers.set("authorization", `DPoP ${access}`)
-  headers.set("dpop", await dpopProof(dpopOf(account), "POST", url, access))
   for (const [k, v] of Object.entries(clientHeaders())) headers.set(k, v)
   headers.set("x-freecode-machine-identity", machineIdentity())
   headers.set("x-freecode-surface", "desktop")
@@ -462,9 +670,23 @@ async function sendOnce({ account, api, auth, request, init, conversation, onDon
   // One turn per run, as the desktop's engine makes it.
   headers.set("x-freecode-account-turn", turn)
 
+  const privateJwk = dpopOf(account)
+  const sign = async () => {
+    headers.set("authorization", `DPoP ${access}`)
+    headers.set("dpop", await dpopProof(privateJwk, "POST", url, access, nonceOf(url, privateJwk, nonces)))
+  }
+  await sign()
+
   let response
   try {
     response = await fetch(url, { ...init, headers })
+    rememberNonce(url, privateJwk, response, nonces)
+    if (await nonceChallenge(response)) {
+      await discard(response)
+      await sign()
+      response = await fetch(url, { ...init, headers })
+      rememberNonce(url, privateJwk, response, nonces)
+    }
   } catch (error) {
     await releaseTurn(account, api, auth, turn)
     throw error
@@ -703,20 +925,35 @@ function installationId() {
   return cachedInstallation
 }
 
-async function getJson(account, url) {
+async function getJson(account, url, signal, nonces) {
   const access = accessOf(account)
-  const res = await fetch(url, {
-    headers: {
-      authorization: `DPoP ${access}`,
-      dpop: await dpopProof(dpopOf(account), "GET", url, access),
-      accept: "application/json",
-      ...clientHeaders(),
-      "x-freecode-machine-identity": await machineIdentity(),
-    },
-    signal: AbortSignal.timeout(20_000),
-  })
+  const privateJwk = dpopOf(account)
+  const headers = {
+    authorization: `DPoP ${access}`,
+    accept: "application/json",
+    ...clientHeaders(),
+    "x-freecode-machine-identity": await machineIdentity(),
+  }
+  const sign = async () => {
+    headers.dpop = await dpopProof(privateJwk, "GET", url, access, nonceOf(url, privateJwk, nonces))
+  }
+  const deadline = combineSignals(signal, AbortSignal.timeout(USAGE_TIMEOUT_MS))
+  await sign()
+  let res = await fetch(url, { headers, signal: deadline })
+  rememberNonce(url, privateJwk, res, nonces)
+  if (await nonceChallenge(res)) {
+    await discard(res)
+    await sign()
+    res = await fetch(url, { headers, signal: deadline })
+    rememberNonce(url, privateJwk, res, nonces)
+  }
   const body = await res.json().catch(() => undefined)
-  if (!res.ok) throw new Error(`freecode 回答 HTTP ${res.status}`)
+  if (!res.ok) {
+    if (process.env.FREECODE_DEBUG === "1") console.log(`[freecode] GET ${url} HTTP ${res.status}`)
+    const error = new Error(`freecode 回答 HTTP ${res.status}`)
+    error.status = res.status
+    throw error
+  }
   return body
 }
 
@@ -730,7 +967,7 @@ async function newDpopKey() {
   return { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y, d: jwk.d }
 }
 
-async function dpopProof(privateJwk, htm, htu, accessToken) {
+async function dpopProof(privateJwk, htm, htu, accessToken, nonce, iatOffset = clockSkewMs) {
   if (!privateJwk?.d) throw new Error("DPoP key missing")
   const key = await crypto.subtle.importKey(
     "jwk",
@@ -748,7 +985,8 @@ async function dpopProof(privateJwk, htm, htu, accessToken) {
     jti: base64url(randomBytes(16)),
     htm,
     htu,
-    iat: Math.floor(Date.now() / 1000),
+    iat: proofIat(iatOffset),
+    ...(nonce ? { nonce } : {}),
   }
   if (accessToken) payload.ath = base64url(createHash("sha256").update(accessToken).digest())
   const input = `${base64url(JSON.stringify(header))}.${base64url(JSON.stringify(payload))}`
@@ -1019,7 +1257,7 @@ function nonNegative(value) {
 /* the desktop app's saved session (Windows, one-time import)           */
 /* ------------------------------------------------------------------ */
 
-function readDesktopSession() {
+function readDesktopSession(auth, nonces) {
   if (platform() !== "win32") return undefined
   const home = process.env.USERPROFILE ?? ""
   if (home === "") return undefined
@@ -1046,6 +1284,10 @@ function readDesktopSession() {
     const plain = Buffer.concat([decipher.update(body.subarray(0, body.length - 16)), decipher.final()])
     const parsed = JSON.parse(plain.toString("utf8").replace(/^fcv3:/, ""))
     if (typeof parsed?.refreshToken !== "string") return undefined
+    if (typeof parsed?.dpopNonce === "string" && parsed.dpopPrivateJwk?.x) {
+      const url = `${auth}${TOKEN_PATH}`
+      rememberNonce(url, parsed.dpopPrivateJwk, { headers: { get: (name) => name.toLowerCase() === "dpop-nonce" ? parsed.dpopNonce : undefined } }, nonces)
+    }
     return { refreshToken: parsed.refreshToken, dpopPrivateJwk: parsed.dpopPrivateJwk }
   } catch {
     return undefined
@@ -1098,15 +1340,36 @@ function expiredSoon(account) {
   return expires > 0 && expires - Date.now() < 60_000
 }
 
+// A stable name for one account's concurrency slots, without putting a token
+// in a map key or a log line. The DPoP key stays the same across renewals and
+// is unique per sign-in, so it separates accounts that carry no id yet.
+function accountSlotKey(account) {
+  const id = account?.accountId ?? account?.metadata?.accountId ?? account?.email ?? account?.metadata?.email
+  if (typeof id === "string" && id.trim() !== "") return `id:${id.trim().toLowerCase()}`
+  const dpop = dpopOf(account)
+  if (dpop?.x && dpop?.y) return `dpop:${createHash("sha256").update(`${dpop.x}.${dpop.y}`).digest("hex").slice(0, 24)}`
+  const secret = refreshOf(account) || accessOf(account)
+  return `secret:${createHash("sha256").update(secret).digest("hex").slice(0, 24)}`
+}
+
 function accountWith(account, tokens) {
   if (account?.type === "api") {
     return {
       ...account,
       key: tokens.access,
-      metadata: { ...(account.metadata ?? {}), refresh: tokens.refresh, expires: tokens.expires },
+      metadata: {
+        ...(account.metadata ?? {}),
+        refresh: tokens.refresh || refreshOf(account),
+        expires: tokens.expires,
+      },
     }
   }
-  return { ...account, access: tokens.access, refresh: tokens.refresh, expires: tokens.expires }
+  return {
+    ...account,
+    access: tokens.access,
+    refresh: tokens.refresh || refreshOf(account),
+    expires: tokens.expires,
+  }
 }
 
 function option(options, key) {
@@ -1134,4 +1397,30 @@ function messageOf(error) {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function combineSignals(...signals) {
+  const valid = signals.filter(Boolean)
+  if (valid.length === 0) return undefined
+  if (valid.length === 1) return valid[0]
+  return AbortSignal.any(valid)
+}
+
+function nonceOf(url, privateJwk, nonces) {
+  if (!nonces || !privateJwk?.x) return undefined
+  return nonces.get(`${new URL(url).origin}\0${privateJwk.x}`)
+}
+
+function rememberNonce(url, privateJwk, response, nonces) {
+  const nonce = response?.headers?.get?.("DPoP-Nonce")
+  if (!nonce || !nonces || !privateJwk?.x) return
+  nonces.set(`${new URL(url).origin}\0${privateJwk.x}`, nonce)
+}
+
+async function nonceChallenge(response) {
+  if (![400, 401].includes(response.status)) return false
+  const challenge = response.headers.get("www-authenticate") ?? ""
+  if (challenge.includes("use_dpop_nonce")) return true
+  const body = await response.clone().json().catch(() => undefined)
+  return body?.error === "invalid_dpop_proof" || body?.error === "use_dpop_nonce"
 }

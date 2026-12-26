@@ -35,6 +35,7 @@ const state = {
   turns: [],
   lastHeaders: {},
   busyOnce: false,
+  omitIdToken: false,
 }
 const validAccess = () => `access_${state.issued}`
 const validRefresh = () => `refresh_${state.issued}`
@@ -62,6 +63,14 @@ const server = createServer((req, res) => {
         state.polled += 1
         if (state.polled === 1) return json(res, 400, { error: "authorization_pending" })
         state.issued += 1
+        if (state.omitIdToken) {
+          return json(res, 200, {
+            access_token: validAccess(),
+            refresh_token: validRefresh(),
+            expires_in: 3600,
+            token_type: "DPoP",
+          })
+        }
         return json(res, 200, {
           access_token: validAccess(),
           refresh_token: validRefresh(),
@@ -95,6 +104,14 @@ const server = createServer((req, res) => {
           { id: "muse-ember", label: "Muse Ember 1.1" },
         ],
         defaultModel: "free",
+      })
+    }
+
+    if (url.pathname === "/api/auth/get-session") {
+      state.lastAuth = req.headers.authorization
+      if (!state.omitIdToken) return json(res, 404, { error: "no route" })
+      return json(res, 200, {
+        user: { id: "user_from_session", email: "session@example.com" },
       })
     }
 
@@ -289,6 +306,18 @@ await check("the machine identity is stable and well-formed", async () => {
   assert.equal(decoded.v, 1)
   assert.match(decoded.f, /^[A-Za-z0-9_-]{43}$/)
   assert.ok(["strong", "medium", "weak"].includes(decoded.q))
+})
+
+await check("sign-in identifies the account when the token response has no id_token", async () => {
+  state.omitIdToken = true
+  state.polled = 0
+  const started = await plugin.auth.methods[0].authorize()
+  const result = await started.callback(undefined, {})
+  state.omitIdToken = false
+  assert.equal(result.type, "success")
+  assert.equal(result.accountId, "user_from_session")
+  assert.equal(result.email, "session@example.com")
+  assert.equal(state.lastAuth, `DPoP ${result.access}`)
 })
 
 console.log(failures === 0 ? "\nall checks passed" : `\n${failures} check(s) failed`)
