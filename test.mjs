@@ -36,16 +36,50 @@ const state = {
   lastHeaders: {},
   busyOnce: false,
   omitIdToken: false,
+  deviceDpop: undefined,
+  invalidGrantOnce: false,
+  serverSkewMs: -10_000,
+  requireServerClock: true,
+  serverTimeSyncs: 0,
+  rejectedDpopClocks: 0,
+  deviceProofServerNow: 0,
 }
 const validAccess = () => `access_${state.issued}`
 const validRefresh = () => `refresh_${state.issued}`
+const serverNow = () => Date.now() + state.serverSkewMs
+
+function checkDpopClock(req, res) {
+  if (!state.requireServerClock || !req.headers.dpop) return false
+  const proof = JSON.parse(Buffer.from(String(req.headers.dpop).split(".")[1], "base64url").toString())
+  if (Math.abs(proof.iat * 1000 - serverNow()) <= 2_000) return false
+  state.rejectedDpopClocks += 1
+  res.writeHead(400, {
+    "content-type": "application/json",
+    "x-freecode-server-time": String(serverNow()),
+  })
+  res.end(JSON.stringify({
+    error: "invalid_dpop_proof",
+    dpop_reason: "clock_skew",
+    error_description: "iat is outside the accepted window",
+  }))
+  return true
+}
 
 const server = createServer((req, res) => {
   const url = new URL(req.url, "http://127.0.0.1")
   let body = ""
   req.on("data", (chunk) => { body += chunk })
   req.on("end", () => {
+    if (url.pathname === "/api/auth/freecode/time") {
+      state.serverTimeSyncs += 1
+      res.writeHead(200, { "x-freecode-server-time": String(serverNow()) })
+      return res.end()
+    }
+
     if (url.pathname === "/api/auth/device/code") {
+      if (checkDpopClock(req, res)) return
+      state.deviceDpop = req.headers.dpop
+      state.deviceProofServerNow = serverNow()
       return json(res, 200, {
         device_code: "dc_test",
         user_code: "TESTCODE",
@@ -57,11 +91,16 @@ const server = createServer((req, res) => {
     }
 
     if (url.pathname === "/oauth2/token" || url.pathname.startsWith("/api/auth/oauth2/token")) {
+      if (checkDpopClock(req, res)) return
       const form = new URLSearchParams(body)
       state.lastDpop = req.headers.dpop
       if (form.get("grant_type") === "urn:ietf:params:oauth:grant-type:device_code") {
         state.polled += 1
         if (state.polled === 1) return json(res, 400, { error: "authorization_pending" })
+        if (state.invalidGrantOnce) {
+          state.invalidGrantOnce = false
+          return json(res, 400, { error: "invalid_grant" })
+        }
         state.issued += 1
         if (state.omitIdToken) {
           return json(res, 200, {
@@ -189,6 +228,17 @@ await check("sign-in asks for a device code, then finishes by itself", async () 
   assert.equal(signedIn.accountId, "test@example.com")
   assert.ok(signedIn.dpop?.d, "a DPoP key is kept with the sign-in")
   assert.ok(signedIn.expires > Date.now())
+  const deviceHeader = JSON.parse(Buffer.from(state.deviceDpop.split(".")[0], "base64url").toString())
+  const deviceClaims = JSON.parse(Buffer.from(state.deviceDpop.split(".")[1], "base64url").toString())
+  const tokenHeader = JSON.parse(Buffer.from(state.lastDpop.split(".")[0], "base64url").toString())
+  assert.equal(deviceHeader.jwk.x, tokenHeader.jwk.x, "the device code and its token use one DPoP key")
+  assert.ok(state.serverTimeSyncs > 0, "the device flow calibrated its clock first")
+  assert.ok(
+    Math.abs(deviceClaims.iat * 1000 - state.deviceProofServerNow) <= 2_000,
+    `DPoP used freecode's clock (proof ${deviceClaims.iat * 1000}, server ${state.deviceProofServerNow})`,
+  )
+  assert.ok(Math.abs(deviceClaims.iat * 1000 - Date.now()) > 5_000, "the system clock was actually ahead")
+  assert.equal(state.rejectedDpopClocks, 0, "no proof was sent with the skewed system clock")
 })
 
 await check("the funded list and the region-locked models are both listed", async () => {
@@ -318,6 +368,18 @@ await check("sign-in identifies the account when the token response has no id_to
   assert.equal(result.accountId, "user_from_session")
   assert.equal(result.email, "session@example.com")
   assert.equal(state.lastAuth, `DPoP ${result.access}`)
+})
+
+await check("a rejected browser approval explains the real cause", async () => {
+  state.invalidGrantOnce = true
+  state.polled = 0
+  const started = await plugin.auth.methods[0].authorize()
+  const result = await started.callback(undefined, {})
+  assert.equal(result.type, "failed")
+  assert.match(result.error, /网页端没有批准/)
+  assert.match(result.error, /freecode\.sh\/app/)
+  assert.doesNotMatch(result.error, /account\/settings#privacy-heading/)
+  assert.match(result.error, /不是本地时钟或隐私选项的问题/)
 })
 
 console.log(failures === 0 ? "\nall checks passed" : `\n${failures} check(s) failed`)

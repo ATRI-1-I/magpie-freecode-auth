@@ -25,6 +25,8 @@ const CLIENT_ID = "freecode-cli"
 const DEVICE_SCOPE = "openid profile email offline_access freecode:inference"
 const TOKEN_PATH = "/api/auth/oauth2/token"
 const DEVICE_CODE_PATH = "/api/auth/device/code"
+const SERVER_TIME_PATH = "/api/auth/freecode/time"
+const SERVER_TIME_HEADER = "x-freecode-server-time"
 const FUNDED_MODELS_PATH = "/api/workspace/funded-models"
 const INFERENCE_BASE = "/api/workspace/inference/v1"
 const TURN_PATH = "/api/workspace/account-slots/turn"
@@ -39,10 +41,75 @@ const RUN_SLOTS = 2
 const USAGE_TIMEOUT_MS = 12_000
 const REFRESH_TIMEOUT_MS = 8_000
 const CLOCK_SKEW_OFFSETS_MS = [-30_000, -60_000, -90_000, -120_000, 30_000, 60_000, 90_000]
+const SERVER_TIME_TIMEOUT_MS = 3_000
+const SERVER_TIME_TTL_MS = 60_000
+const DPOP_CLOCK_TOLERANCE_MS = 2_000
 let clockSkewMs = 0
+let dpopClock
+let serverTimeCheckedAt = 0
+let serverTimeSync
 
 function proofIat(offset = clockSkewMs) {
-  return Math.floor((Date.now() + offset) / 1000)
+  return Math.floor((dpopClock ? dpopNow() : Date.now() + offset) / 1000)
+}
+
+function dpopNow() {
+  return dpopClock
+    ? dpopClock.timestamp + performance.now() - dpopClock.monotonic
+    : Date.now() + clockSkewMs
+}
+
+function setDpopClock(timestamp) {
+  if (!Number.isFinite(timestamp)) return false
+  dpopClock = { timestamp, monotonic: performance.now() }
+  return true
+}
+
+// The desktop trusts the millisecond timestamp on this header. The Date
+// header is only a rounded fallback; a ten-second clock difference is already
+// enough for freecode to reject a DPoP proof.
+function rememberDpopServerTime(response) {
+  const timestamp = response?.headers?.get?.(SERVER_TIME_HEADER)
+  if (response?.redirected || !/^\d{13}$/.test(timestamp ?? "")) return false
+  return setDpopClock(Number(timestamp))
+}
+
+function calibrateDpopClock(response) {
+  if (response?.redirected || rememberDpopServerTime(response)) return true
+  const serverTime = Date.parse(response?.headers?.get?.("date") ?? "")
+  if (!Number.isFinite(serverTime) || Math.abs(serverTime - dpopNow()) <= DPOP_CLOCK_TOLERANCE_MS) {
+    return false
+  }
+  return setDpopClock(serverTime)
+}
+
+async function syncDpopServerTime(auth, { signal, force = false } = {}) {
+  const now = Date.now()
+  if (!force && serverTimeCheckedAt > 0 && now - serverTimeCheckedAt < SERVER_TIME_TTL_MS) {
+    return dpopClock !== undefined
+  }
+  if (serverTimeSync) return serverTimeSync
+  serverTimeSync = (async () => {
+    serverTimeCheckedAt = now
+    const timeout = AbortSignal.timeout(SERVER_TIME_TIMEOUT_MS)
+    try {
+      const response = await fetch(`${auth}${SERVER_TIME_PATH}`, {
+        method: "HEAD",
+        headers: { accept: "application/json" },
+        signal: combineSignals(signal, timeout),
+        redirect: "error",
+        cache: "no-store",
+      })
+      if (response.ok) calibrateDpopClock(response)
+    } catch {
+      /* The clock fallbacks below still cover a server that hides this route. */
+    } finally {
+      serverTimeSync = undefined
+    }
+    signal?.throwIfAborted()
+    return dpopClock !== undefined
+  })()
+  return serverTimeSync
 }
 
 function nextClockSkew(current) {
@@ -220,12 +287,12 @@ export const FreeCodePlugin = async (input = {}, options = {}) => {
           label: "freecode 账号（浏览器登录，一次）",
           async authorize() {
             const startedAt = Date.now()
-            const device = await requestDeviceCode(auth)
+            const device = await requestDeviceCode(auth, dpopNonces)
             return {
               url: device.verification_uri_complete ?? device.verification_uri,
               instructions: device.user_code
-                ? `打开的页面里确认一下，验证码是 ${device.user_code}（按提示完成账号授权及数据选项）。确认完这里会自己完成。`
-                : "在打开的页面里确认一下，按提示完成账号授权及数据选项，确认完这里会自己完成。",
+                ? `打开的页面里批准这台设备，验证码是 ${device.user_code}。页面显示批准成功后这里会自动完成；若提示“未被授权批准”，先用同一账号到 freecode.sh/app 完成注册/首次设置，再重新登录。`
+                : "在打开的页面里批准这台设备。页面显示批准成功后这里会自动完成；若提示“未被授权批准”，先用同一账号到 freecode.sh/app 完成注册/首次设置，再重新登录。",
               method: "auto",
               async callback(_code, { signal } = {}) {
                 const granted = await waitForGrant(auth, device, { signal, startedAt, nonces: dpopNonces })
@@ -448,24 +515,79 @@ export const _internal = {
 /* sign-in                                                             */
 /* ------------------------------------------------------------------ */
 
-async function requestDeviceCode(auth) {
-  const res = await fetch(`${auth}${DEVICE_CODE_PATH}`, {
-    method: "POST",
-    headers: { "content-type": "application/json", accept: "application/json" },
-    body: JSON.stringify({ client_id: CLIENT_ID, resource: API, scope: DEVICE_SCOPE }),
-    signal: AbortSignal.timeout(20_000),
-  })
-  const body = await res.json().catch(() => undefined)
-  if (!res.ok || !body?.device_code) throw new Error(`freecode 的设备码没拿到（HTTP ${res.status}）`)
-  return body
+async function requestDeviceCode(auth, nonces) {
+  const url = `${auth}${DEVICE_CODE_PATH}`
+  const privateJwk = await newDpopKey()
+  await syncDpopServerTime(auth)
+  let res
+  let body
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json",
+        dpop: await dpopProof(privateJwk, "POST", url, undefined, nonceOf(url, privateJwk, nonces)),
+        ...clientHeaders(),
+      },
+      body: JSON.stringify({ client_id: CLIENT_ID, resource: API, scope: DEVICE_SCOPE }),
+      signal: AbortSignal.timeout(20_000),
+    })
+    rememberNonce(url, privateJwk, res, nonces)
+    rememberDpopServerTime(res)
+    body = await res.json().catch(() => undefined)
+    if (res.ok && body?.device_code) return { ...body, privateJwk }
+    if (attempt < 2 && nonceError(res, body)) continue
+    break
+  }
+  if (!res.ok || !body?.device_code) throw new Error(authErrorMessage(res, body))
+  return { ...body, privateJwk }
 }
 
-async function waitForGrant(auth, device, { signal, startedAt, nonces }) {
-  const privateJwk = await newDpopKey()
+function deviceGrantError() {
+  return (
+    "网页端没有批准这次设备登录（invalid_grant）。如果页面显示“您未被授权批准此设备授权”，" +
+    "说明当前 freecode 账号没有设备授权资格（常见于还没完成 freecode 注册/首次设置，或账号受限），" +
+    "不是本地时钟或隐私选项的问题。请先用同一账号打开 https://freecode.sh/app 完成注册/设置，" +
+    "再运行 magpie plugin login freecode 获取新的验证码；仍失败请换账号或联系 freecode。"
+  )
+}
+
+function authErrorMessage(response, body) {
+  const code = typeof body?.error === "string"
+    ? body.error
+    : typeof body?.code === "string"
+      ? body.code
+      : ""
+  const known = {
+    registered_account_required:
+      "这个登录还没有对应的 freecode 账号。请先打开 https://freecode.sh/app 完成注册和首次设置，再重新登录。",
+    SIGN_IN_REQUIRED:
+      "这个登录还没有对应的 freecode 账号。请先打开 https://freecode.sh/app 完成注册和首次设置，再重新登录。",
+    device_verification_required:
+      "freecode 无法验证这台设备。请确认系统时间已自动同步，再重新登录；如果网页端要求设备验证，也需要在网页里完成。",
+    account_blocked:
+      "这个 freecode 账号当前被限制使用，请联系 freecode 支持；插件无法绕过账号限制。",
+    vpn_blocked:
+      "freecode 拒绝了当前 VPN/代理网络。请关闭 VPN 或更换网络后重试。",
+    invalid_dpop_proof:
+      "freecode 无法验证 DPoP 请求。请检查系统时间是否自动同步，然后重新登录。",
+    invalid_grant: deviceGrantError(),
+    access_denied: "你在浏览器里拒绝了这次登录。",
+    expired_token: "登录码过期了，重新点一次登录。",
+  }
+  if (known[code]) return known[code]
+  return `freecode 没给登录结果（HTTP ${response?.status ?? "?"}${code ? `, ${code}` : ""}）`
+}
+
+async function waitForGrant(auth, device, { signal, startedAt, nonces, privateJwk = device.privateJwk } = {}) {
+  privateJwk ??= await newDpopKey()
+  await syncDpopServerTime(auth, { signal })
   const deadline = Date.now() + Math.min(device.expires_in ?? 900, 900) * 1000
   let interval = Math.max(2, device.interval ?? 5) * 1000
   const url = `${auth}${TOKEN_PATH}`
   let skewOffset = clockSkewMs
+  let retriedAfterTimeSync = false
 
   while (Date.now() < deadline) {
     await sleep(interval)
@@ -489,9 +611,12 @@ async function waitForGrant(auth, device, { signal, startedAt, nonces }) {
         signal: combineSignals(signal, AbortSignal.timeout(REFRESH_TIMEOUT_MS + 12_000)),
       })
       rememberNonce(url, privateJwk, res, nonces)
+      rememberDpopServerTime(res)
       const body = await res.json().catch(() => undefined)
       if (clockSkewError(body)) {
-        skewOffset = nextClockSkew(skewOffset)
+        const measured = responseSkew(res)
+        if (!dpopClock) skewOffset = measured ?? nextClockSkew(skewOffset)
+        calibrateDpopClock(res)
         await discard(res)
         if (attempt >= CLOCK_SKEW_OFFSETS_MS.length) {
           return { ok: false, error: "本机时间与 freecode 服务器不同步，请校准系统时间后重试。" }
@@ -510,11 +635,16 @@ async function waitForGrant(auth, device, { signal, startedAt, nonces }) {
         clockSkewMs = skewOffset
         return { ok: true, tokens: tokensOf(body, privateJwk) }
       }
-      if (attempt === 0 && (await nonceChallenge(res))) {
-        await discard(res)
-        continue
+      if (attempt < 2 && nonceError(res, body)) continue
+      if (code === "invalid_grant") {
+        if (!retriedAfterTimeSync && !dpopClock) {
+          retriedAfterTimeSync = true
+          await syncDpopServerTime(auth, { signal, force: true })
+          if (dpopClock) continue
+        }
+        return { ok: false, error: deviceGrantError() }
       }
-      return { ok: false, error: `freecode 没给登录结果（HTTP ${res.status}${code ? `, ${code}` : ""}）` }
+      return { ok: false, error: authErrorMessage(res, body) }
     }
   }
   return { ok: false, error: "等浏览器确认超时了，重新点一次登录。" }
@@ -527,6 +657,7 @@ async function exchangeRefresh(auth, refreshToken, privateJwk, signal, nonces) {
   if (!privateJwk?.d) return { ok: false, expired: true, error: "没有 DPoP 私钥" }
   try {
     const url = `${auth}${TOKEN_PATH}`
+    await syncDpopServerTime(auth, { signal })
     const form = new URLSearchParams({
       grant_type: "refresh_token",
       refresh_token: refreshToken,
@@ -534,6 +665,7 @@ async function exchangeRefresh(auth, refreshToken, privateJwk, signal, nonces) {
     })
     const deadline = combineSignals(signal, AbortSignal.timeout(REFRESH_TIMEOUT_MS))
     let skewOffset = clockSkewMs
+    let triedDateSkew = false
     let res
     for (let attempt = 0; ; attempt += 1) {
       res = await fetch(url, {
@@ -547,12 +679,23 @@ async function exchangeRefresh(auth, refreshToken, privateJwk, signal, nonces) {
         signal: deadline,
       })
       rememberNonce(url, privateJwk, res, nonces)
+      rememberDpopServerTime(res)
       const body = await res.json().catch(() => undefined)
       if (clockSkewError(body)) {
-        skewOffset = nextClockSkew(skewOffset)
+        const measured = responseSkew(res)
+        if (!dpopClock) skewOffset = measured ?? nextClockSkew(skewOffset)
+        calibrateDpopClock(res)
         await discard(res)
         if (attempt < CLOCK_SKEW_OFFSETS_MS.length) continue
         return { ok: false, expired: false, error: "本机时间与 freecode 服务器不同步，请校准系统时间后重试。" }
+      }
+      if ([400, 401].includes(res.status) && nonceError(res, body) && attempt < 2) continue
+      if (body?.error === "invalid_grant" && !triedDateSkew) {
+        if (!dpopClock) {
+          await syncDpopServerTime(auth, { signal, force: true })
+          triedDateSkew = true
+          if (dpopClock) continue
+        }
       }
       if (!res.ok || !body?.access_token) {
         const expired = res.status === 400 || res.status === 401
@@ -681,11 +824,15 @@ async function sendOnce({ account, api, auth, request, init, conversation, onDon
   try {
     response = await fetch(url, { ...init, headers })
     rememberNonce(url, privateJwk, response, nonces)
+    rememberDpopServerTime(response)
+    if (response.status === 401) calibrateDpopClock(response)
     if (await nonceChallenge(response)) {
       await discard(response)
       await sign()
       response = await fetch(url, { ...init, headers })
       rememberNonce(url, privateJwk, response, nonces)
+      rememberDpopServerTime(response)
+      if (response.status === 401) calibrateDpopClock(response)
     }
   } catch (error) {
     await releaseTurn(account, api, auth, turn)
@@ -776,6 +923,7 @@ async function turnCall(account, api, auth, turn, action) {
       body: JSON.stringify({ turn, action }),
       signal: AbortSignal.timeout(5_000),
     })
+    rememberDpopServerTime(res)
     await res.body?.cancel?.()
   } catch {
     /* a turn that cannot be released expires on its own */
@@ -941,11 +1089,15 @@ async function getJson(account, url, signal, nonces) {
   await sign()
   let res = await fetch(url, { headers, signal: deadline })
   rememberNonce(url, privateJwk, res, nonces)
+  rememberDpopServerTime(res)
+  if (res.status === 401) calibrateDpopClock(res)
   if (await nonceChallenge(res)) {
     await discard(res)
     await sign()
     res = await fetch(url, { headers, signal: deadline })
     rememberNonce(url, privateJwk, res, nonces)
+    rememberDpopServerTime(res)
+    if (res.status === 401) calibrateDpopClock(res)
   }
   const body = await res.json().catch(() => undefined)
   if (!res.ok) {
@@ -1423,4 +1575,17 @@ async function nonceChallenge(response) {
   if (challenge.includes("use_dpop_nonce")) return true
   const body = await response.clone().json().catch(() => undefined)
   return body?.error === "invalid_dpop_proof" || body?.error === "use_dpop_nonce"
+}
+
+function nonceError(response, body) {
+  if (![400, 401].includes(response.status)) return false
+  if (body?.error === "use_dpop_nonce" || body?.error === "invalid_dpop_proof") return true
+  return (response.headers.get("www-authenticate") ?? "").includes("use_dpop_nonce")
+}
+
+// The Date header is to the second, which is all a DPoP iat needs.
+function responseSkew(response) {
+  const server = Date.parse(response.headers.get("date") ?? "")
+  if (!Number.isFinite(server)) return undefined
+  return Math.round((server - Date.now()) / 1000) * 1000
 }
