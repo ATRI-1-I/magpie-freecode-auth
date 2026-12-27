@@ -30,7 +30,8 @@ const SERVER_TIME_HEADER = "x-freecode-server-time"
 const FUNDED_MODELS_PATH = "/api/workspace/funded-models"
 const INFERENCE_BASE = "/api/workspace/inference/v1"
 const TURN_PATH = "/api/workspace/account-slots/turn"
-const CLIENT_VERSION = "0.1.0-rc.2035"
+const CLIENT_VERSION = "0.1.0-rc.2039"
+const CLIENT_USER_AGENT = "opencode/latest/2.5.1/cli"
 const TURN_RENEW_MS = 45_000
 const MAX_ATTEMPTS = 5
 const MAX_BACKOFF_MS = 20_000
@@ -98,7 +99,7 @@ async function syncDpopServerTime(auth, { signal, force = false } = {}) {
     try {
       const response = await fetch(`${auth}${SERVER_TIME_PATH}`, {
         method: "HEAD",
-        headers: { accept: "application/json" },
+        headers: { accept: "application/json", "user-agent": CLIENT_USER_AGENT },
         signal: combineSignals(signal, timeout),
         redirect: "error",
         cache: "no-store",
@@ -995,7 +996,7 @@ async function discard(response) {
 
 function clientHeaders() {
   return {
-    "user-agent": `FreeCode/${CLIENT_VERSION}`,
+    "user-agent": CLIENT_USER_AGENT,
     "x-freecode-version": CLIENT_VERSION,
     "x-freecode-platform": platform(),
     "x-freecode-architecture": arch(),
