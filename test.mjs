@@ -270,10 +270,13 @@ await check("a request carries DPoP, ath and the machine identity", async () => 
   assert.equal((await response.json()).content[0].text, "mock ok")
 })
 
-await check("the request looks like the desktop client", async () => {
+await check("the request looks like the desktop engine", async () => {
   const h = state.lastHeaders
-  assert.match(h["user-agent"], /^FreeCode\/\d+\.\d+\.\d+/)
-  assert.equal(h["x-freecode-version"], h["user-agent"].slice("FreeCode/".length))
+  // freecode serves /messages only to the User-Agent its own engine sends, and
+  // answers 403 desktop_client_required to anything else — FreeCode/x.y.z
+  // included. The desktop version travels in x-freecode-version instead.
+  assert.match(h["user-agent"], /^opencode\/latest\/\d+\.\d+\.\d+\/(cli|desktop)$/)
+  assert.match(h["x-freecode-version"], /^\d+\.\d+\.\d+-rc\.\d+$/)
   assert.ok(h["x-freecode-platform"])
   assert.ok(h["x-freecode-architecture"])
   assert.match(h["x-freecode-device-label"], /^Free Code/)

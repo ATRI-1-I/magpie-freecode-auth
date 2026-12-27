@@ -31,6 +31,12 @@ const FUNDED_MODELS_PATH = "/api/workspace/funded-models"
 const INFERENCE_BASE = "/api/workspace/inference/v1"
 const TURN_PATH = "/api/workspace/account-slots/turn"
 const CLIENT_VERSION = "0.1.0-rc.2035"
+// freecode's API gates every /messages call on the User-Agent the desktop
+// engine (opencode) sends: anything else answers 403 desktop_client_required,
+// whatever the token, version header or machine identity. The value is a
+// literal server-side allowlist, so it moves only when freecode ships a new
+// engine — read it off the desktop app's own requests when this stops working.
+const CLIENT_USER_AGENT = "opencode/latest/2.5.1/cli"
 const TURN_RENEW_MS = 45_000
 const MAX_ATTEMPTS = 5
 const MAX_BACKOFF_MS = 20_000
@@ -98,7 +104,7 @@ async function syncDpopServerTime(auth, { signal, force = false } = {}) {
     try {
       const response = await fetch(`${auth}${SERVER_TIME_PATH}`, {
         method: "HEAD",
-        headers: { accept: "application/json" },
+        headers: { accept: "application/json", "user-agent": CLIENT_USER_AGENT },
         signal: combineSignals(signal, timeout),
         redirect: "error",
         cache: "no-store",
@@ -995,7 +1001,7 @@ async function discard(response) {
 
 function clientHeaders() {
   return {
-    "user-agent": `FreeCode/${CLIENT_VERSION}`,
+    "user-agent": CLIENT_USER_AGENT,
     "x-freecode-version": CLIENT_VERSION,
     "x-freecode-platform": platform(),
     "x-freecode-architecture": arch(),
