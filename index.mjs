@@ -39,6 +39,9 @@ const MAX_BACKOFF_MS = 20_000
 // every other signed-in account behind it.
 const RUN_SLOTS = 2
 const USAGE_TIMEOUT_MS = 12_000
+// freecode resets the promoted model's allowance exactly a week out, so that
+// window's span is a week rather than a day.
+const PROMOTION_SPAN_SECONDS = 7 * 24 * 3600
 const REFRESH_TIMEOUT_MS = 8_000
 const CLOCK_SKEW_OFFSETS_MS = [-30_000, -60_000, -90_000, -120_000, 30_000, 60_000, 90_000]
 const SERVER_TIME_TIMEOUT_MS = 3_000
@@ -360,6 +363,13 @@ export const FreeCodePlugin = async (input = {}, options = {}) => {
 
       // What is left of the account's free allowance, as the desktop's Usage
       // page reads it.
+      //
+      // freecode meters two pools, and only one of them is under
+      // /api/workspace/usage: that is the workspace-wide daily allowance (what
+      // the `free` / DeepSeek model draws on). The promoted model's own
+      // allowance — Gemini Helium for now — is served from funded-models as
+      // `promotion`, so reading the first endpoint alone leaves the Usage page
+      // showing a single window.
       async usage(getAuth, _provider, options = {}) {
         const { signal } = options
         const budget = AbortSignal.timeout(USAGE_TIMEOUT_MS)
@@ -370,32 +380,56 @@ export const FreeCodePlugin = async (input = {}, options = {}) => {
           const refreshed = await refreshLocked(account, { signal: deadline })
           if (refreshed.ok) account = refreshed.account
         }
-        try {
-          let body
+        // One JSON read with the account's own 401 path: renew once, retry once.
+        const read = async (path, timeout) => {
+          const url = `${api}${path}`
           try {
-            body = await getJson(account, `${api}/api/workspace/usage`, deadline, dpopNonces)
+            return { body: await getJson(account, url, combineSignals(signal, timeout), dpopNonces) }
           } catch (error) {
-            if (error?.status !== 401) throw error
-            const refreshed = await refreshLocked(account, { force: true, signal: deadline })
-            if (!refreshed.ok) throw error
+            if (error?.status !== 401) return { error }
+            const refreshed = await refreshLocked(account, { force: true, signal: combineSignals(signal, timeout) })
+            if (!refreshed.ok) return { error }
             account = refreshed.account
-            body = await getJson(account, `${api}/api/workspace/usage`, deadline, dpopNonces)
+            try {
+              return { body: await getJson(account, url, combineSignals(signal, timeout), dpopNonces) }
+            } catch (retryError) {
+              return { error: retryError }
+            }
           }
-          const today = body?.usage?.today
+        }
+        try {
+          // The two pools are separate requests; ask for them together so the
+          // Usage page pays for one round trip, not two.
+          const [daily, funded] = await Promise.all([
+            read("/api/workspace/usage", budget),
+            read(FUNDED_MODELS_PATH, AbortSignal.timeout(USAGE_TIMEOUT_MS)),
+          ])
+          if (daily.error) throw daily.error
+          const today = daily.body?.usage?.today
           if (!today || typeof today.usedRatio !== "number") return { windows: [] }
-          const used = Math.round(today.usedRatio * 1000) / 10
-          const user = account?.accountId ?? account?.metadata?.accountId ?? account?.email ?? account?.metadata?.email
-          return {
-            ...(typeof user === "string" && user ? { user } : {}),
-            windows: [
-              {
-                name: "今日免费额度",
-                used,
-                resetsAt: typeof today.resetsAt === "string" ? today.resetsAt : undefined,
-                span: 24 * 3600,
-              },
-            ],
+          const windows = [
+            {
+              name: "今日免费额度",
+              used: Math.round(today.usedRatio * 1000) / 10,
+              resetsAt: typeof today.resetsAt === "string" ? today.resetsAt : undefined,
+              span: 24 * 3600,
+            },
+          ]
+          // A missing promotion must not take the daily window down with it:
+          // the failed second request costs the extra row, nothing else.
+          const promotion = funded.body?.promotion
+          if (promotion && typeof promotion.usedRatio === "number") {
+            windows.push({
+              name: `${promotion.label ?? promotion.model ?? "推广模型"} 额度`,
+              used: Math.round(promotion.usedRatio * 1000) / 10,
+              resetsAt: typeof promotion.resetsAt === "string" ? promotion.resetsAt : undefined,
+              span: PROMOTION_SPAN_SECONDS,
+            })
+          } else if (funded.error) {
+            log("warn", `usage: promotion ${messageOf(funded.error)}`)
           }
+          const user = account?.accountId ?? account?.metadata?.accountId ?? account?.email ?? account?.metadata?.email
+          return { ...(typeof user === "string" && user ? { user } : {}), windows }
         } catch (error) {
           if (signal?.aborted || budget.aborted || error?.name === "AbortError") {
             return { windows: [], error: "额度查询超时" }

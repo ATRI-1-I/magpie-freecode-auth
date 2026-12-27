@@ -162,7 +162,18 @@ const server = createServer(async (req, res) => {
     if (checkNonce(req, res)) return
     const account = accountOfHeader(req.headers.authorization)
     if (!account) return json(res, 401, { error: "unauthorized" })
-    return json(res, 200, { models: [{ id: "free", label: `Model ${account.toUpperCase()}` }] })
+    if (state.promotionBroken === account) return json(res, 500, { error: "boom" })
+    return json(res, 200, {
+      models: [{ id: "free", label: `Model ${account.toUpperCase()}` }],
+      // The promoted model keeps its own allowance, served only from here.
+      promotion: {
+        model: "gemini-neon",
+        label: "Gemini Helium",
+        usedRatio: account === "a" ? 0.05 : account === "b" ? 0.25 : 0.4,
+        available: true,
+        resetsAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+      },
+    })
   }
 
   if (url.pathname === "/api/workspace/inference/v1/messages") {
@@ -294,6 +305,22 @@ await check("each account shows its own usage", async () => {
   assert.equal(usageA.user, "a@example.com")
   assert.equal(usageB.user, "b@example.com")
   assert.equal(usageC.user, "c@example.com")
+  // The promoted model's allowance is a second window, per account.
+  assert.equal(usageA.windows.length, 2)
+  assert.equal(usageA.windows[1].name, "Gemini Helium 额度")
+  assert.equal(usageA.windows[1].used, 5)
+  assert.equal(usageB.windows[1].used, 25)
+  assert.equal(usageC.windows[1].used, 40)
+  assert.equal(usageA.windows[1].span, 7 * 24 * 3600)
+})
+
+await check("a broken promotion request keeps the daily window", async () => {
+  state.promotionBroken = "a"
+  const usage = await as("a@example.com", () => plugin.auth.usage(async () => store.get("a@example.com")))
+  state.promotionBroken = undefined
+  assert.equal(usage.windows.length, 1)
+  assert.equal(usage.windows[0].used, 10)
+  assert.equal(usage.error, undefined)
 })
 
 await check("each account gets its own funded models", async () => {
@@ -455,13 +482,13 @@ await check("a DPoP-Nonce challenge is answered on login, refresh, models, usage
   const usage = await as(signed.accountId, () =>
     plugin.auth.usage(async () => store.get(signed.accountId)),
   )
-  assert.equal(usage.windows.length, 1, "usage was fetched after answering the nonce")
+  assert.equal(usage.windows.length, 2, "usage was fetched after answering the nonce")
 
   store.set(signed.accountId, { ...store.get(signed.accountId), expires: Date.now() + 1000 })
   const refreshed = await as(signed.accountId, () =>
     plugin.auth.usage(async () => store.get(signed.accountId)),
   )
-  assert.equal(refreshed.windows.length, 1, "refresh answered the nonce")
+  assert.equal(refreshed.windows.length, 2, "refresh answered the nonce")
 
   const loader = await loaderFor(signed.accountId)
   const response = await as(signed.accountId, () =>
