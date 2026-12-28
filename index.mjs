@@ -32,7 +32,7 @@ const INFERENCE_BASE = "/api/workspace/inference/v1"
 const TURN_PATH = "/api/workspace/account-slots/turn"
 // the desktop app's build as this plugin last saw it; it rides along in
 // x-freecode-version and is not what the gate looks at
-const CLIENT_VERSION = "0.1.0-rc.2039"
+const CLIENT_VERSION = "0.1.0-rc.2044"
 // freecode's API gates every /messages call on the User-Agent the desktop
 // engine (opencode) sends: anything else answers 403 desktop_client_required,
 // whatever the token, version header or machine identity. The value is a
@@ -534,7 +534,7 @@ export const FreeCodePlugin = async (input = {}, options = {}) => {
       if (id === "") return
       let conversation = conversations.get(id)
       if (!conversation) {
-        conversation = { id: randomUUID(), createdAt: Date.now() }
+        conversation = { id: newConversationId(), createdAt: Date.now() }
         conversations.set(id, conversation)
         if (conversations.size > 256) conversations.delete(conversations.keys().next().value)
       }
@@ -849,11 +849,20 @@ async function sendOnce({ account, api, auth, request, init, conversation, onDon
   for (const [k, v] of Object.entries(clientHeaders())) headers.set(k, v)
   headers.set("x-freecode-machine-identity", machineIdentity())
   headers.set("x-freecode-surface", "desktop")
-  headers.set("x-freecode-desktop-funded-catalog", "1")
   headers.set("x-freecode-conversation", conversation.id)
   headers.set("x-freecode-conversation-created-at", String(conversation.createdAt))
   // One turn per run, as the desktop's engine makes it.
   headers.set("x-freecode-account-turn", turn)
+  // 2026-12-28 rc.2043: a run is resumable and reports its progress; the
+  // reply comes back inside an envelope the server writes (see unwrapEnvelope).
+  headers.set("accept-encoding", "identity")
+  headers.set("x-freecode-inference-progress", "1")
+  headers.set("x-freecode-resumable", "1")
+  headers.set("x-freecode-resume-id", randomUUID())
+  headers.set("x-freecode-resume-protocol", "2")
+  headers.set("x-freecode-resume-created-at", String(Date.now()))
+  headers.set("x-freecode-ember-fallback-v1", "1")
+  headers.set("x-freecode-ember-turn-id", `msg_${randomUUID()}`)
 
   const privateJwk = dpopOf(account)
   const sign = async () => {
@@ -903,7 +912,61 @@ async function sendOnce({ account, api, auth, request, init, conversation, onDon
     onDone?.()
     return response
   }
-  return holdTurn({ response, account, api, auth, turn, onDone })
+  return unwrapEnvelope(await holdTurn({ response, account, api, auth, turn, onDone }))
+}
+
+// 2026-12-28 rc.2043: a run that asked for inference progress answers with its
+// own framing instead of the reply. JSON lines first — `{"queued":...}` while
+// the run waits, then one `{"status":N,"headers":[[k,v],...]}` line naming the
+// reply it settled on — and only after that line the reply's own bytes. Read
+// up to that line, then hand the rest through as the response the caller asked
+// for. A reply that never names a status is the framing failing, not an answer.
+async function unwrapEnvelope(response) {
+  const type = response.headers.get("content-type") ?? ""
+  if (!type.includes("inference-progress") || !response.body) return response
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ""
+  let head
+  while (!head) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    let at
+    while ((at = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, at).trim()
+      buffer = buffer.slice(at + 1)
+      if (line === "") continue
+      let parsed
+      try {
+        parsed = JSON.parse(line)
+      } catch {
+        continue
+      }
+      if (typeof parsed?.status === "number") {
+        head = parsed
+        break
+      }
+    }
+  }
+  if (!head) {
+    await reader.cancel().catch(() => {})
+    throw new Error("freecode 没有给出这次推理的结果状态")
+  }
+  const rest = new ReadableStream({
+    start(controller) {
+      if (buffer !== "") controller.enqueue(new TextEncoder().encode(buffer))
+    },
+    async pull(controller) {
+      const { done, value } = await reader.read()
+      if (done) controller.close()
+      else controller.enqueue(value)
+    },
+    cancel(reason) {
+      return reader.cancel(reason)
+    },
+  })
+  return new Response(rest, { status: head.status, headers: new Headers(head.headers ?? []) })
 }
 
 // A live turn is renewed while the reply runs and released when it ends, so
@@ -1027,9 +1090,20 @@ function conversationOf(headers) {
   const id = get("x-freecode-conversation") ?? ""
   const createdAt = Number(get("x-freecode-conversation-created-at"))
   if (typeof id === "string" && id !== "" && Number.isFinite(createdAt) && createdAt > 0) {
-    return { id, createdAt }
+    return { id: conversationShape(id), createdAt }
   }
-  return { id: randomUUID(), createdAt: Date.now() }
+  return { id: newConversationId(), createdAt: Date.now() }
+}
+
+// 2026-12-28 rc.2043: the inference gate only takes conversations named
+// ses_freecode_chat_<32 hex>. Anything else is answered like a stale client.
+function conversationShape(id) {
+  if (/^ses_freecode_chat_[0-9a-f]{32}$/.test(id)) return id
+  return newConversationId()
+}
+
+function newConversationId() {
+  return `ses_freecode_chat_${randomUUID().replace(/-/g, "")}`
 }
 
 function seedModelOf(id, seed) {

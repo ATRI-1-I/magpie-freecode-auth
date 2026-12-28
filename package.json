@@ -1,6 +1,6 @@
 {
   "name": "magpie-freecode-auth",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "description": "freecode (freecode.sh) models in magpie and OpenCode: browser sign-in, quota-aware routing across accounts, straight to freecode's own API. No desktop app needed. Unofficial.",
   "type": "module",
   "main": "./opencode.mjs",
@@ -12,6 +12,7 @@
     "opencode.mjs",
     "opencode2.mjs",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE",
     "icon.png"
   ],

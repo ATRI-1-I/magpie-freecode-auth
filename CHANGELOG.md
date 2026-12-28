@@ -1,0 +1,12 @@
+# CHANGELOG
+
+## 0.2.9
+
+适配 freecode 桌面端 rc.2043 的推理协议。
+
+- 推理请求改为桌面端的 resumable + inference-progress 形状，并拆开服务端返回的信封行（`queued` / `status`），把真正的回复交给宿主。
+- 会话 id 改用 `ses_freecode_chat_<32hex>` 格式。
+- 移除会触发 Cloudflare 拦截的 `x-freecode-desktop-funded-catalog` 请求头。
+- 客户端版本头更新到 `0.1.0-rc.2044`。
+
+`node test.mjs && node test-multi.mjs` 全部通过，并在真实账号上验证了一次完整推理。
