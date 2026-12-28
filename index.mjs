@@ -30,7 +30,9 @@ const SERVER_TIME_HEADER = "x-freecode-server-time"
 const FUNDED_MODELS_PATH = "/api/workspace/funded-models"
 const INFERENCE_BASE = "/api/workspace/inference/v1"
 const TURN_PATH = "/api/workspace/account-slots/turn"
-const CLIENT_VERSION = "0.1.0-rc.2035"
+// the desktop app's build as this plugin last saw it; it rides along in
+// x-freecode-version and is not what the gate looks at
+const CLIENT_VERSION = "0.1.0-rc.2039"
 // freecode's API gates every /messages call on the User-Agent the desktop
 // engine (opencode) sends: anything else answers 403 desktop_client_required,
 // whatever the token, version header or machine identity. The value is a
