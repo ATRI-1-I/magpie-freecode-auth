@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 0.2.11
+
+适配 freecode 桌面端 rc.2045 的第二次收紧。
+
+- 把 `x-freecode-resumable: 1` 加回来：服务端的新门禁要求这个开关，缺了会回 403 `desktop_client_required`（「Open the latest Freecode Desktop app and sign in to continue.」）。
+- 仍然不发 `x-freecode-resume-id` / `x-freecode-resume-protocol` / `x-freecode-resume-created-at` —— 带这三个会被 400 `Invalid resumable attempt payload` 拒绝。
+- `x-freecode-inference-progress: 1`、`x-freecode-attention: watching`、`ses_freecode_chat_<32hex>` 会话 id 和信封拆包不变。
+
+`node test.mjs && node test-multi.mjs` 全部通过，并在真实账号上验证了一次完整推理。
+
 ## 0.2.10
 
 适配 freecode 桌面端 rc.2045 的推理协议变化。

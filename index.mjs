@@ -853,13 +853,14 @@ async function sendOnce({ account, api, auth, request, init, conversation, onDon
   headers.set("x-freecode-conversation-created-at", String(conversation.createdAt))
   // One turn per run, as the desktop's engine makes it.
   headers.set("x-freecode-account-turn", turn)
-  // 2026-12-29 rc.2045: the resumable headers (resumable / resume-id /
-  // resume-protocol / resume-created-at) now answer 400 Invalid resumable
-  // attempt payload; inference-progress + the ses_ conversation still go
-  // through as an envelope. x-freecode-attention is what the desktop sends.
+  // 2026-12-29 rc.2045: resume-id / resume-protocol / resume-created-at
+  // answer 400 Invalid resumable attempt payload when sent, but the server
+  // gate wants the bare x-freecode-resumable: 1 back — inference-progress,
+  // that flag and the ses_ conversation are what gets through as an envelope.
   headers.set("accept-encoding", "identity")
   headers.set("x-freecode-inference-progress", "1")
   headers.set("x-freecode-attention", "watching")
+  headers.set("x-freecode-resumable", "1")
   headers.set("x-freecode-ember-fallback-v1", "1")
   headers.set("x-freecode-ember-turn-id", `msg_${randomUUID()}`)
 

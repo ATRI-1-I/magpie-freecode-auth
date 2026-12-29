@@ -282,13 +282,14 @@ await check("the request looks like the desktop engine", async () => {
   assert.match(h["x-freecode-device-label"], /^Free Code/)
   assert.ok(h["x-freecode-timezone"])
   assert.equal(h["x-freecode-surface"], "desktop")
-  // rc.2045: the resumable headers are gone (400 Invalid resumable attempt
-  // payload); inference-progress + the ses_ conversation carry the gate.
+  // rc.2045: the server gate wants the bare resumable flag back, but the
+  // resume-id / resume-protocol / resume-created-at payload is rejected.
   assert.equal(h["x-freecode-desktop-funded-catalog"], undefined)
   assert.equal(h["x-freecode-inference-progress"], "1")
-  assert.equal(h["x-freecode-resumable"], undefined)
+  assert.equal(h["x-freecode-resumable"], "1")
   assert.equal(h["x-freecode-resume-protocol"], undefined)
   assert.equal(h["x-freecode-resume-id"], undefined)
+  assert.equal(h["x-freecode-resume-created-at"], undefined)
   assert.equal(h["x-freecode-attention"], "watching")
   assert.match(h["x-freecode-conversation"], /^ses_freecode_chat_[0-9a-f]{32}$/)
   assert.match(h["x-freecode-installation"], /^h1_[a-f0-9]{64}$/)
