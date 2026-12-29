@@ -16,6 +16,11 @@
 - 适配 DPoP 绑定令牌、机器指纹、以及 2026-12-28/29 期间服务端几次协议调整（resumable / inference-progress / 信封响应）
 - 最后发布版本为 v0.2.11，适配 `0.1.0-rc.2045`
 
+## 官方下载
+
+- [freecode 官方下载页](https://freecode.sh/download) — 桌面端（macOS / Windows / Linux）与网页版入口
+- [freecode 官网](https://freecode.sh)
+
 ## 为什么停在这里
 
 freecode 明确不欢迎第三方客户端，并在 2026-12-28 一天内多次调整服务端校验；继续跟进既与上游意愿相悖，也难以长期维持。详见 [CHANGELOG.md](./CHANGELOG.md) 与 [issue #4](../../issues/4)。
