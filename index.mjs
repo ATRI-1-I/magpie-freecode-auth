@@ -32,7 +32,7 @@ const INFERENCE_BASE = "/api/workspace/inference/v1"
 const TURN_PATH = "/api/workspace/account-slots/turn"
 // the desktop app's build as this plugin last saw it; it rides along in
 // x-freecode-version and is not what the gate looks at
-const CLIENT_VERSION = "0.1.0-rc.2044"
+const CLIENT_VERSION = "0.1.0-rc.2045"
 // freecode's API gates every /messages call on the User-Agent the desktop
 // engine (opencode) sends: anything else answers 403 desktop_client_required,
 // whatever the token, version header or machine identity. The value is a
@@ -853,14 +853,13 @@ async function sendOnce({ account, api, auth, request, init, conversation, onDon
   headers.set("x-freecode-conversation-created-at", String(conversation.createdAt))
   // One turn per run, as the desktop's engine makes it.
   headers.set("x-freecode-account-turn", turn)
-  // 2026-12-28 rc.2043: a run is resumable and reports its progress; the
-  // reply comes back inside an envelope the server writes (see unwrapEnvelope).
+  // 2026-12-29 rc.2045: the resumable headers (resumable / resume-id /
+  // resume-protocol / resume-created-at) now answer 400 Invalid resumable
+  // attempt payload; inference-progress + the ses_ conversation still go
+  // through as an envelope. x-freecode-attention is what the desktop sends.
   headers.set("accept-encoding", "identity")
   headers.set("x-freecode-inference-progress", "1")
-  headers.set("x-freecode-resumable", "1")
-  headers.set("x-freecode-resume-id", randomUUID())
-  headers.set("x-freecode-resume-protocol", "2")
-  headers.set("x-freecode-resume-created-at", String(Date.now()))
+  headers.set("x-freecode-attention", "watching")
   headers.set("x-freecode-ember-fallback-v1", "1")
   headers.set("x-freecode-ember-turn-id", `msg_${randomUUID()}`)
 

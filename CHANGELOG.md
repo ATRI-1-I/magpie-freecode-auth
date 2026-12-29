@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 0.2.10
+
+适配 freecode 桌面端 rc.2045 的推理协议变化。
+
+- 去掉 `x-freecode-resumable` / `x-freecode-resume-id` / `x-freecode-resume-protocol` / `x-freecode-resume-created-at` 请求头 —— rc.2045 起带这组头会被 400 `Invalid resumable attempt payload` 拒绝。
+- 改发 `x-freecode-attention: watching`；`x-freecode-inference-progress: 1`、`ses_freecode_chat_<32hex>` 会话 id 和信封拆包保持不变。
+- 客户端版本头更新到 `0.1.0-rc.2045`。
+
+`node test.mjs && node test-multi.mjs` 全部通过，并在真实账号上验证了一次完整推理。
+
 ## 0.2.9
 
 适配 freecode 桌面端 rc.2043 的推理协议。
